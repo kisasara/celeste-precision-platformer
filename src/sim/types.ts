@@ -338,6 +338,8 @@ export interface PhysicsConfig {
   // Horizontal run
   maxRunSpeed: number;
   groundAccel: number;
+  /** Deceleration when releasing horizontal input (Celeste RunAccel=1000; 400 in legacy preset) */
+  stopDecel: number;
   groundDecel: number;
   airAccelMult: number;
   airDecelMult: number;

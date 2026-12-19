@@ -1,10 +1,61 @@
-// Minimal HUD overlay + localStorage persistence for checkpoints, berries, speedrun time, deaths, grab mode, and presets.
+// Minimal HUD overlay + A/B Feel Profile Switcher + Copy Feel Report + localStorage persistence.
 
 import type { PhysicsConfig, RoomData, WorldSnapshot } from '../sim/types';
 
 const SAVE_STORAGE_KEY = 'celeste_summit_save_v1';
 
 export type GrabMode = 'hold' | 'toggle';
+export type FeelProfileId = 'A' | 'B' | 'C' | 'D';
+
+export interface FeelProfileDef {
+  id: FeelProfileId;
+  label: string;
+  renderInterpolation: boolean;
+  overrides: Partial<PhysicsConfig>;
+}
+
+export const FEEL_PROFILES: readonly FeelProfileDef[] = [
+  {
+    id: 'A',
+    label: 'A: Celeste Crisp',
+    renderInterpolation: false,
+    overrides: {
+      stopDecel: 1000,
+    },
+  },
+  {
+    id: 'B',
+    label: 'B: Celeste Smooth (120Hz+)',
+    renderInterpolation: true,
+    overrides: {
+      stopDecel: 1000,
+    },
+  },
+  {
+    id: 'C',
+    label: 'C: Ultra-Snappy',
+    renderInterpolation: false,
+    overrides: {
+      stopDecel: 1200,
+      groundAccel: 1150,
+      dashFreezeFrames: 2,
+      jumpBufferFrames: 7,
+      coyoteFrames: 7,
+    },
+  },
+  {
+    id: 'D',
+    label: 'D: Legacy (v1)',
+    renderInterpolation: true,
+    overrides: {
+      stopDecel: 400,
+    },
+  },
+];
+
+export function getFeelProfile(id: FeelProfileId): FeelProfileDef {
+  return FEEL_PROFILES.find((p) => p.id === id) ?? FEEL_PROFILES[0];
+}
 
 export interface PersistedSave {
   currentRoomId: string;
@@ -12,6 +63,7 @@ export interface PersistedSave {
   bestTimeMs: number | null;
   deaths: number;
   grabMode: GrabMode;
+  feelProfile: FeelProfileId;
   presets: Record<string, Partial<PhysicsConfig>>;
 }
 
@@ -22,6 +74,7 @@ export function loadPersistedSave(): PersistedSave {
     bestTimeMs: null,
     deaths: 0,
     grabMode: 'hold',
+    feelProfile: 'A',
     presets: {},
   };
   try {
@@ -29,12 +82,15 @@ export function loadPersistedSave(): PersistedSave {
     const raw = localStorage.getItem(SAVE_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedSave>;
+    const fp = parsed.feelProfile;
+    const validFp: FeelProfileId = fp === 'A' || fp === 'B' || fp === 'C' || fp === 'D' ? fp : 'A';
     return {
       currentRoomId: typeof parsed.currentRoomId === 'string' ? parsed.currentRoomId : fallback.currentRoomId,
       collectedBerries: Array.isArray(parsed.collectedBerries) ? parsed.collectedBerries : [],
       bestTimeMs: typeof parsed.bestTimeMs === 'number' ? parsed.bestTimeMs : null,
       deaths: typeof parsed.deaths === 'number' ? parsed.deaths : 0,
       grabMode: parsed.grabMode === 'toggle' ? 'toggle' : 'hold',
+      feelProfile: validFp,
       presets: parsed.presets && typeof parsed.presets === 'object' ? parsed.presets : {},
     };
   } catch {
@@ -64,6 +120,8 @@ export function formatSpeedrunTime(ms: number): string {
 
 export interface HudCallbacks {
   onSelectRoom: (roomId: string) => void;
+  onSelectFeelProfile: (id: FeelProfileId) => void;
+  onCopyFeelReport: () => string;
   onToggleMute: () => void;
   onToggleDebug: () => void;
   onResetRoom: () => void;
@@ -76,11 +134,14 @@ export class GameHud {
   private bestEl: HTMLElement;
   private berriesEl: HTMLElement;
   private deathsEl: HTMLElement;
+  private feelSelect: HTMLSelectElement;
+  private copyBtn: HTMLButtonElement;
   private roomSelect: HTMLSelectElement;
   private grabBtn: HTMLButtonElement;
   private muteBtn: HTMLButtonElement;
   private debugBtn: HTMLButtonElement;
   private controlsHint: HTMLElement;
+  private toastEl: HTMLElement;
   private totalBerries: number;
 
   private lastTimerText = '';
@@ -88,6 +149,7 @@ export class GameHud {
   private lastDeathCount = -1;
   private lastRoomId = '';
   private hintFaded = false;
+  private toastTimeout: number | null = null;
 
   constructor(container: HTMLElement, rooms: readonly RoomData[], callbacks: HudCallbacks) {
     this.totalBerries = rooms.reduce((acc, r) => acc + r.berries.length, 0);
@@ -128,9 +190,36 @@ export class GameHud {
 
     leftGroup.append(timerWrap, berryPill, deathPill);
 
-    // Top-right room & controls pill
+    // Top-right Feel Profile A/B switcher + room & controls
     const rightGroup = document.createElement('div');
     rightGroup.className = 'hud-group';
+
+    this.feelSelect = document.createElement('select');
+    this.feelSelect.className = 'hud-select hud-feel-select';
+    this.feelSelect.setAttribute('aria-label', 'Feel profile preset');
+    this.feelSelect.title = 'Switch A/B Feel Profile live';
+    for (const profile of FEEL_PROFILES) {
+      const opt = document.createElement('option');
+      opt.value = profile.id;
+      opt.textContent = profile.label;
+      this.feelSelect.appendChild(opt);
+    }
+    this.feelSelect.addEventListener('change', () => {
+      callbacks.onSelectFeelProfile(this.feelSelect.value as FeelProfileId);
+      this.feelSelect.blur();
+    });
+
+    this.copyBtn = document.createElement('button');
+    this.copyBtn.type = 'button';
+    this.copyBtn.className = 'hud-btn';
+    this.copyBtn.textContent = 'Copy Feel';
+    this.copyBtn.title = 'Copy 1-line Feel Report to clipboard';
+    this.copyBtn.addEventListener('click', () => {
+      const summary = callbacks.onCopyFeelReport();
+      this.copyToClipboard(summary);
+      this.showToast('Copied Feel Report!');
+      this.copyBtn.blur();
+    });
 
     this.roomSelect = document.createElement('select');
     this.roomSelect.className = 'hud-select';
@@ -186,11 +275,25 @@ export class GameHud {
       this.debugBtn.blur();
     });
 
-    rightGroup.append(this.roomSelect, this.grabBtn, resetBtn, this.muteBtn, this.debugBtn);
+    rightGroup.append(
+      this.feelSelect,
+      this.copyBtn,
+      this.roomSelect,
+      this.grabBtn,
+      resetBtn,
+      this.muteBtn,
+      this.debugBtn,
+    );
 
     const topBar = document.createElement('div');
     topBar.className = 'hud-topbar';
     topBar.append(leftGroup, rightGroup);
+
+    // Toast notification for "Copied!"
+    this.toastEl = document.createElement('div');
+    this.toastEl.className = 'hud-toast';
+    this.toastEl.setAttribute('role', 'status');
+    this.toastEl.setAttribute('aria-live', 'polite');
 
     // Subtle bottom-left control hints (fades cleanly after initial movement)
     this.controlsHint = document.createElement('div');
@@ -198,8 +301,43 @@ export class GameHud {
     this.controlsHint.textContent =
       'Move: Arrows/WASD · Jump: C/Space/J · Dash: X/K · Grab: Z/L/Shift · Respawn: R · Debug: F1 · Mute: M';
 
-    this.root.append(topBar, this.controlsHint);
+    this.root.append(topBar, this.toastEl, this.controlsHint);
     container.appendChild(this.root);
+  }
+
+  private copyToClipboard(text: string): void {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).catch(() => {});
+        return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch {
+      // ignore clipboard errors in headless environments
+    }
+  }
+
+  public showToast(msg: string): void {
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.add('is-visible');
+    if (this.toastTimeout !== null) {
+      window.clearTimeout(this.toastTimeout);
+    }
+    this.toastTimeout = window.setTimeout(() => {
+      this.toastEl.classList.remove('is-visible');
+      this.toastTimeout = null;
+    }, 1500);
+  }
+
+  public setFeelProfile(id: FeelProfileId): void {
+    this.feelSelect.value = id;
   }
 
   public setMuted(muted: boolean): void {

@@ -57,7 +57,8 @@ const PARAM_GROUPS: ParamGroup[] = [
     params: [
       { key: 'maxRunSpeed', label: 'Max Run Speed', min: 40, max: 180, step: 1 },
       { key: 'groundAccel', label: 'Ground Accel', min: 200, max: 2000, step: 20 },
-      { key: 'groundDecel', label: 'Ground Decel', min: 100, max: 1600, step: 20 },
+      { key: 'stopDecel', label: 'Stop Decel (0-input)', min: 200, max: 1600, step: 20 },
+      { key: 'groundDecel', label: 'Overspeed Bleed (Gnd)', min: 100, max: 1600, step: 20 },
       { key: 'airAccelMult', label: 'Air Accel Mult', min: 0.1, max: 1.5, step: 0.05 },
       { key: 'airDecelMult', label: 'Air Decel Mult', min: 0.1, max: 1.5, step: 0.05 },
       { key: 'overSpeedDecel', label: 'Over-Speed Decel', min: 40, max: 800, step: 10 },
@@ -145,6 +146,7 @@ export interface TuningPanelCallbacks {
   onSetTimeScale: (scale: number) => void;
   onTogglePause: () => void;
   onStepFrame: () => void;
+  onToggleInterpolation: () => void;
   onSavePreset: (name: string, config: PhysicsConfig) => void;
   getSavedPresets: () => Record<string, Partial<PhysicsConfig>>;
 }
@@ -169,6 +171,7 @@ export class TuningPanel {
   // Playback buttons
   private speedButtons: Map<number, HTMLButtonElement> = new Map();
   private pauseBtn: HTMLButtonElement;
+  private interpBtn: HTMLButtonElement;
 
   // Sliders map
   private sliders: Map<keyof PhysicsConfig, { input: HTMLInputElement; val: HTMLElement }> =
@@ -272,7 +275,17 @@ export class TuningPanel {
       stepBtn.blur();
     });
 
-    playBox.append(this.pauseBtn, stepBtn);
+    this.interpBtn = document.createElement('button');
+    this.interpBtn.type = 'button';
+    this.interpBtn.className = 'tp-mini-btn';
+    this.interpBtn.textContent = '0-Lag';
+    this.interpBtn.title = 'Toggle render interpolation (0-Lag raw 60Hz vs Smooth 120Hz+)';
+    this.interpBtn.addEventListener('click', () => {
+      callbacks.onToggleInterpolation();
+      this.interpBtn.blur();
+    });
+
+    playBox.append(this.pauseBtn, stepBtn, this.interpBtn);
 
     // Scrollable sliders container
     const slidersScroll = document.createElement('div');
@@ -496,6 +509,11 @@ export class TuningPanel {
     for (const [spd, btn] of this.speedButtons.entries()) {
       btn.classList.toggle('is-active', Math.abs(spd - scale) < 0.01);
     }
+  }
+
+  public setInterpolationUI(enabled: boolean): void {
+    this.interpBtn.textContent = enabled ? 'Interp' : '0-Lag';
+    this.interpBtn.classList.toggle('is-active', enabled);
   }
 
   public syncSliders(config: PhysicsConfig): void {

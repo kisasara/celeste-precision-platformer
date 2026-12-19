@@ -1407,3 +1407,201 @@ describe('Celeste Benchmark Parity (Player.cs)', () => {
     assert.equal(waveVx, cfg.hyperSpeedX);
   });
 });
+
+// ============================================================================
+// 10. Celeste Wall Mechanics & Stopping Feel (#34 / #37)
+// ============================================================================
+describe('Celeste Wall Mechanics & Stop Feel (#34)', () => {
+  test('stopDecel=1000 gives crisp ~6f ground stop vs legacy 400 (~14f)', () => {
+    const crispCfg = createPhysicsConfig();
+    assert.equal(crispCfg.stopDecel, 1000);
+    const crispW = new World(makeFlatFloorRoom(20, 40), crispCfg);
+    (crispW.getSnapshot().player as { vx: number; onGround: boolean }).vx = crispCfg.maxRunSpeed;
+    (crispW.getSnapshot().player as { onGround: boolean }).onGround = true;
+    let crispStopFrames = 0;
+    for (let i = 1; i <= 30; i++) {
+      const t = crispW.step(emptyInput());
+      if (t.vel.x === 0) {
+        crispStopFrames = i;
+        break;
+      }
+    }
+
+    const legacyCfg = createPhysicsConfig({ stopDecel: 400 });
+    const legacyW = new World(makeFlatFloorRoom(20, 40), legacyCfg);
+    (legacyW.getSnapshot().player as { vx: number; onGround: boolean }).vx = legacyCfg.maxRunSpeed;
+    (legacyW.getSnapshot().player as { onGround: boolean }).onGround = true;
+    let legacyStopFrames = 0;
+    for (let i = 1; i <= 30; i++) {
+      const t = legacyW.step(emptyInput());
+      if (t.vel.x === 0) {
+        legacyStopFrames = i;
+        break;
+      }
+    }
+
+    console.log(`[WALL][StopDecel] crisp(1000)=${crispStopFrames}f, legacy(400)=${legacyStopFrames}f`);
+    assert.ok(crispStopFrames >= 4 && crispStopFrames <= 6, `Expected 4..6f crisp stop, got ${crispStopFrames}f`);
+    assert.ok(legacyStopFrames >= 12, `Expected legacy 400 stop >= 12f, got ${legacyStopFrames}f`);
+  });
+
+  test('holding Grab during Climb-Jump completes full upward arc without frame-6 re-grab', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID);
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth;
+    p.y = 140;
+    p.facing = 1;
+    p.onGround = false;
+
+    world.step(driver.frame({ grab: true })); // enter climb
+    let minY = 140;
+    let regrabbedWhileRising = false;
+    for (let i = 0; i < 30; i++) {
+      const t = world.step(driver.frame({ grab: true, jump: true }));
+      if (t.pos.y < minY) minY = t.pos.y;
+      if (t.state === 'climb' && t.vel.y < 0) regrabbedWhileRising = true;
+    }
+    const rise = 140 - minY;
+    console.log(`[WALL][ClimbJumpArc] rise=${rise}px, regrabbedWhileRising=${regrabbedWhileRising}`);
+    assert.equal(regrabbedWhileRising, false);
+    assert.ok(rise >= 24, `Expected full climb-jump arc >= 24px, got ${rise}px`);
+  });
+
+  test('grounded next to wall holding Grab allows walking away and 0-stamina ground jump', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 0, 20, GRID_COLS, 3, TileType.SOLID);
+    fillTileRect(tiles, 15, 10, 2, 10, TileType.SOLID); // wall at x=120
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth;
+    p.y = 160 - cfg.playerHeight;
+    p.facing = 1;
+    p.onGround = true;
+
+    // Ground jump while holding Grab next to wall -> ground jump, 0 stamina cost!
+    const tJump = world.step(driver.frame({ grab: true, jump: true }));
+    const je = tJump.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump');
+    assert.equal(je.kind, 'ground');
+    assert.equal(tJump.stamina, cfg.climbMaxStamina);
+
+    // Walking away while holding Grab next to wall -> must move left freely!
+    const w2 = new World(makeRoom(tiles), cfg);
+    const d2 = new ScriptedInputDriver();
+    const p2 = w2.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    p2.x = 120 - cfg.playerWidth;
+    p2.y = 160 - cfg.playerHeight;
+    p2.facing = 1;
+    p2.onGround = true;
+    const startX = p2.x;
+    for (let i = 0; i < 8; i++) w2.step(d2.frame({ grab: true, left: true }));
+    assert.ok(w2.getTelemetry().pos.x < startX - 2, 'Holding Grab on ground must not glue player to wall');
+  });
+
+  test('Wall-Bounce takes priority over Climb when holding Grab during up-dash', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID);
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth - 1;
+    p.y = 140;
+    p.onGround = false;
+
+    world.step(driver.frame({ up: true, dash: true, grab: true }));
+    for (let i = 0; i < cfg.dashFreezeFrames; i++) {
+      world.step(driver.frame({ up: true, grab: true }));
+    }
+    const t = world.step(driver.frame({ up: true, grab: true, jump: true }));
+    const je = t.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump');
+    assert.equal(je.kind, 'wall_bounce', 'Wall-bounce must beat climb even when Grab is held');
+    assert.equal(t.vel.y, cfg.wallBounceSpeedY);
+  });
+
+  test('entering climb snaps flush to wall (0px gap) and smooths vy with ClimbAccel (900)', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID); // wall at x=120
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; vy: number; facing: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth - 1; // 1px air gap (within climbCheckDistPx=2 step check)
+    p.y = 100;
+    p.vy = 40;
+    p.facing = 1;
+    p.onGround = false;
+
+    const t = world.step(driver.frame({ grab: true }));
+    assert.equal(t.state, 'climb');
+    assert.equal(t.pos.x, 120 - cfg.playerWidth, 'Entering climb must snap flush to 0px gap');
+    // Smooth ClimbAccel: vy decelerates from 40 by 900/60=15 -> 25 (NOT instant snap to 0!)
+    assert.ok(t.vel.y > 0 && t.vel.y <= 30, `Expected smooth ClimbAccel from 40 -> ~25, got ${t.vel.y}`);
+  });
+
+  test('wall-jump forces away direction while neutral wall-jump uses 130/-105 with 0 force timer', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID);
+
+    // Directional wall-jump while pressing back into wall after launch -> forced away!
+    const dw = new World(makeRoom(tiles), cfg);
+    const dd = new ScriptedInputDriver();
+    const dp = dw.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    dp.x = 120 - cfg.playerWidth;
+    dp.y = 100;
+    dp.facing = 1;
+    dp.onGround = false;
+    const tDir = dw.step(dd.frame({ left: true, jump: true }));
+    assert.equal(tDir.vel.x, -cfg.wallJumpHSpeed);
+    const tForced = dw.step(dd.frame({ right: true, jump: true }));
+    assert.ok(tForced.vel.x < -100, `Expected forceMoveX to keep pushing away from wall, got vx=${tForced.vel.x}`);
+
+    // Neutral wall-jump: full 130/-105 AND 0 force timer (so frame-0 air stop decel 650/60 applies immediately)
+    const nw = new World(makeRoom(tiles), cfg);
+    const nd = new ScriptedInputDriver();
+    const np = nw.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean; stamina: number };
+    np.x = 120 - cfg.playerWidth;
+    np.y = 100;
+    np.facing = 1;
+    np.onGround = false;
+    np.stamina = 0;
+    const tNeut = nw.step(nd.frame({ jump: true }));
+    const je = tNeut.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump');
+    assert.equal(je.kind, 'neutral_wall');
+    assertClose(tNeut.vel.x, -(cfg.neutralWallJumpHSpeed - cfg.stopDecel * cfg.airAccelMult * FIXED_DT), 0.5);
+    assert.equal(tNeut.vel.y, -105);
+    assert.equal(nw.getSnapshot().player.wallJumpForceTimer, 0);
+  });
+
+  test('climb-hop holding only Grab+Up clears ledge cleanly even with stopDecel=1000', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 10, 2, 13, TileType.SOLID); // top y=80
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth;
+    p.y = 82;
+    p.facing = 1;
+    p.onGround = false;
+
+    let landed = false;
+    for (let i = 0; i < 40; i++) {
+      const t = world.step(driver.frame({ grab: true, up: true }));
+      if (t.onGround && t.pos.y <= 80 - cfg.playerHeight && t.pos.x >= 120) {
+        landed = true;
+        break;
+      }
+    }
+    assert.equal(landed, true, 'Climb-hop with Grab+Up only should vault onto ledge top');
+  });
+});

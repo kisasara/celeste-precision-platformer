@@ -12,6 +12,7 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   // Horizontal run (px/s & px/s^2)
   maxRunSpeed: 90,
   groundAccel: 1000,
+  stopDecel: 1000,
   groundDecel: 400,
   airAccelMult: 0.65,
   airDecelMult: 0.65,
@@ -59,7 +60,7 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   // Wall jumps
   wallJumpHSpeed: 130,
   wallJumpVSpeed: -105,
-  neutralWallJumpHSpeed: 115,
+  neutralWallJumpHSpeed: 130,
   neutralWallJumpVSpeed: -105,
   wallJumpForceFrames: 10,
 

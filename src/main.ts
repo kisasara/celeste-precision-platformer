@@ -16,7 +16,14 @@ import {
   type Vec2,
   type WorldSnapshot,
 } from './sim/types';
-import { GameHud, loadPersistedSave, persistSave, type GrabMode } from './ui/hud';
+import {
+  GameHud,
+  getFeelProfile,
+  loadPersistedSave,
+  persistSave,
+  type FeelProfileId,
+  type GrabMode,
+} from './ui/hud';
 import { TuningPanel } from './ui/tuning-panel';
 import { World } from './sim/world';
 
@@ -80,6 +87,9 @@ export interface GameSwarmAPI {
   setTimeScale: (scale: number) => void;
   setDebugHud: (open: boolean) => void;
   setGrabMode: (mode: GrabMode) => void;
+  setInterpolation: (enabled: boolean) => void;
+  getInterpolation: () => boolean;
+  setFeelProfile: (id: FeelProfileId) => void;
 }
 
 declare global {
@@ -104,6 +114,8 @@ function bootstrap(): void {
 
   let paused = false;
   let timeScale = 1;
+  let renderInterpolation = false;
+  let currentFeelProfile: FeelProfileId = save.feelProfile;
   let accumulator = 0;
   let lastRafTime = performance.now();
   let runElapsedMs = 0;
@@ -126,6 +138,35 @@ function bootstrap(): void {
     persistSave(save);
     input.setGrabMode(mode);
     hud.setGrabMode(grabMode, input.isGrabLatched());
+  };
+
+  const setRenderInterpolation = (enabled: boolean): void => {
+    renderInterpolation = enabled;
+    tuningPanel.setInterpolationUI(enabled);
+  };
+
+  const applyFeelProfile = (id: FeelProfileId, persist = true): void => {
+    const profile = getFeelProfile(id);
+    currentFeelProfile = profile.id;
+    world.setConfig({ ...DEFAULT_PHYSICS_CONFIG, ...profile.overrides });
+    setRenderInterpolation(profile.renderInterpolation);
+    hud.setFeelProfile(profile.id);
+    tuningPanel.syncSliders(world.getConfig());
+    if (persist) {
+      save.feelProfile = profile.id;
+      persistSave(save);
+    }
+  };
+
+  const buildFeelReport = (): string => {
+    const profile = getFeelProfile(currentFeelProfile);
+    const cfg = world.getConfig();
+    const roomId = world.getSnapshot().roomId;
+    return (
+      `Feel Profile: ${profile.label} | interp=${renderInterpolation ? 'ON' : 'OFF'} | ` +
+      `stopDecel=${cfg.stopDecel} groundAccel=${cfg.groundAccel} dashFreeze=${cfg.dashFreezeFrames}f ` +
+      `jumpBuf=${cfg.jumpBufferFrames}f coyote=${cfg.coyoteFrames}f | grab=${grabMode} | room=${roomId}`
+    );
   };
 
   const loadRoomById = (roomId: string, spawnOverride?: Vec2, withWipe = false): boolean => {
@@ -175,6 +216,12 @@ function bootstrap(): void {
       audio.unlock();
       loadRoomById(roomId, undefined, true);
     },
+    onSelectFeelProfile: (id) => {
+      audio.unlock();
+      applyFeelProfile(id, true);
+      hud.showToast(`Switched to ${getFeelProfile(id).label}`);
+    },
+    onCopyFeelReport: () => buildFeelReport(),
     onToggleMute: toggleMute,
     onToggleDebug: toggleDebug,
     onResetRoom: () => {
@@ -195,7 +242,7 @@ function bootstrap(): void {
       world.setConfig(partial);
     },
     onResetConfig: () => {
-      world.setConfig({ ...DEFAULT_PHYSICS_CONFIG });
+      applyFeelProfile('A', true);
     },
     onSetTimeScale: (scale) => {
       timeScale = Math.max(0.05, Math.min(4, scale));
@@ -213,6 +260,9 @@ function bootstrap(): void {
       const snap = world.getSnapshot();
       renderer.render(snap, 1, tuningPanel.isOpen(), world.getConfig());
     },
+    onToggleInterpolation: () => {
+      setRenderInterpolation(!renderInterpolation);
+    },
     onSavePreset: (name, cfg) => {
       save.presets[name] = { ...cfg };
       persistSave(save);
@@ -220,10 +270,11 @@ function bootstrap(): void {
     getSavedPresets: () => save.presets,
   });
 
-  // Initialize renderer with starting room & persisted berries
+  // Initialize renderer with starting room, persisted berries, grab mode, and active feel profile
   renderer.setCollectedBerries(collectedSet);
   renderer.onRoomLoaded(initialRoom, world.getSnapshot());
   applyGrabMode(grabMode);
+  applyFeelProfile(currentFeelProfile, false);
 
   // Advance exactly 1 deterministic 60Hz tick
   const stepOnce = (override?: Partial<RawInput>): FrameTelemetry => {
@@ -428,7 +479,8 @@ function bootstrap(): void {
       }
     }
 
-    const alpha = paused ? 1 : Math.max(0, Math.min(1, accumulator / FIXED_DT));
+    const alpha =
+      paused || !renderInterpolation ? 1 : Math.max(0, Math.min(1, accumulator / FIXED_DT));
     renderer.render(world.getSnapshot(), alpha, tuningPanel.isOpen(), world.getConfig());
     requestAnimationFrame(loop);
   };
@@ -527,6 +579,15 @@ function bootstrap(): void {
     },
     setGrabMode(mode: GrabMode): void {
       applyGrabMode(mode);
+    },
+    setInterpolation(enabled: boolean): void {
+      setRenderInterpolation(enabled);
+    },
+    getInterpolation(): boolean {
+      return renderInterpolation;
+    },
+    setFeelProfile(id: FeelProfileId): void {
+      applyFeelProfile(id, true);
     },
   };
 

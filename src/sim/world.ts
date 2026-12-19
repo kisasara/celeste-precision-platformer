@@ -94,6 +94,7 @@ export class World {
   private ceilingGraceTimer = 0;
   private wallSpeedRetained = 0;
   private wallSpeedRetentionTimer = 0;
+  private wallJumpForceDir: -1 | 0 | 1 = 0;
 
   // Per-frame reusable telemetry structures
   private readonly events: SimEvent[] = [];
@@ -226,6 +227,7 @@ export class World {
     this.ceilingGraceTimer = 0;
     this.wallSpeedRetained = 0;
     this.wallSpeedRetentionTimer = 0;
+    this.wallJumpForceDir = 0;
     this.deathPhase = 'alive';
     this.deathProgress = 0;
 
@@ -498,7 +500,12 @@ export class World {
     if (p.dashAttackTimer > 0) p.dashAttackTimer--;
     if (p.dashCooldownTimer > 0) p.dashCooldownTimer--;
     if (p.dashRefillCooldownTimer > 0) p.dashRefillCooldownTimer--;
-    if (p.wallJumpForceTimer > 0) p.wallJumpForceTimer--;
+    if (p.wallJumpForceTimer > 0) {
+      p.wallJumpForceTimer--;
+      if (p.wallJumpForceTimer === 0) {
+        this.wallJumpForceDir = 0;
+      }
+    }
     if (p.climbNoMoveTimer > 0) p.climbNoMoveTimer--;
     if (p.liftBoostTimer > 0) {
       p.liftBoostTimer--;
@@ -519,6 +526,7 @@ export class World {
         p.facing = p.wallBoostDir;
         p.vx = p.wallBoostDir * cfg.wallJumpHSpeed;
         p.wallJumpForceTimer = cfg.wallJumpForceFrames;
+        this.wallJumpForceDir = p.wallBoostDir;
         p.wallBoostTimer = 0;
         p.wallBoostDir = 0;
         this.events.push({
@@ -547,6 +555,8 @@ export class World {
         )
       ) {
         p.vx = this.hopWaitX * cfg.climbHopX;
+        p.wallJumpForceTimer = 5;
+        this.wallJumpForceDir = this.hopWaitX;
         this.hopWaitX = 0;
         this.hopWaitXTimer = 0;
       } else if (this.hopWaitXTimer <= 0) {
@@ -994,6 +1004,7 @@ export class World {
     p.dashTimer = 0;
     p.dashAttackTimer = 0;
     p.wallJumpForceTimer = cfg.wallJumpForceFrames;
+    this.wallJumpForceDir = (-wallSide) as -1 | 1;
     this.setDucking(false);
 
     this.events.push({
@@ -1042,6 +1053,33 @@ export class World {
     return 0;
   }
 
+  private performClimbJump(wallSide: -1 | 1): void {
+    const p = this.player;
+    const cfg = this.config;
+
+    p.jumpBufferTimer = 0;
+    p.state = 'normal';
+    p.facing = wallSide;
+    p.vx = 0;
+    p.vy = cfg.jumpSpeed;
+    p.stamina = Math.max(0, p.stamina - cfg.climbJumpStaminaCost);
+    p.climbNoMoveTimer = cfg.climbNoMoveFrames;
+    this.applyLiftBoost();
+    p.varJumpTimer = cfg.varJumpFrames;
+    p.varJumpSpeed = p.vy;
+    this.autoVarJump = false;
+    p.wallBoostTimer = cfg.wallBoostFrames;
+    p.wallBoostDir = (-wallSide) as -1 | 1;
+    this.setDucking(false);
+
+    this.events.push({
+      type: 'jump',
+      x: p.x + p.w / 2,
+      y: p.y + p.h / 2,
+      kind: 'wall',
+    });
+  }
+
   private stepNormalOrWallState(input: InputFrame): void {
     const p = this.player;
     const cfg = this.config;
@@ -1053,50 +1091,70 @@ export class World {
       this.setDucking(false);
     }
 
-    // Check Climb entry / continuation (blocked during climbNoMoveTimer to prevent immediate re-grab)
+    // Priority 1: Dash-attack Wall-Bounce ALWAYS beats Climb (even when holding Grab!)
+    if (p.jumpBufferTimer > 0 && p.dashAttackTimer > 0 && this.tryWallBounce()) {
+      return;
+    }
+
+    // Priority 2: Ground / Coyote Jump or Super/Hyper/Wave-dash ALWAYS beats Climb (0 stamina!)
+    if (p.jumpBufferTimer > 0 && (p.onGround || p.coyoteTimer > 0)) {
+      if (p.dashAttackTimer > 0 && p.dashDirY >= 0) {
+        this.performHyperOrWaveDash(input);
+        return;
+      }
+      const kind: JumpKind = p.onGround ? 'ground' : 'coyote';
+      this.performGroundJump(input, kind);
+      return;
+    }
+
+    // Priority 3: Stamina Wall-Climb entry / continuation (Celeste Player.cs parity)
+    // - Never enter climb from normal/wallslide while moving up (vy < 0) or during varJumpTimer
+    //   so holding Grab never kills a Climb-Jump mid-arc!
+    // - When grounded next to a wall, only enter climb if actively pressing Up (moveY < 0);
+    //   standing/walking away while holding Grab stays in normal state.
     const climbWall = this.findClimbWallDir();
-    const canClimbWall =
+    const wasClimbing = p.state === 'climb';
+    const baseClimbEligible =
       input.grab &&
       climbWall !== 0 &&
       p.stamina > 0 &&
       p.climbNoMoveTimer <= 0 &&
       this.hopWaitX === 0 &&
-      !p.ducking &&
-      (p.state === 'climb' || p.facing === climbWall || input.moveX === climbWall);
+      !p.ducking;
+
+    const canClimbWall = baseClimbEligible
+      ? wasClimbing
+        ? !(p.onGround && input.moveY >= 0)
+        : p.vy >= 0 &&
+          p.varJumpTimer <= 0 &&
+          (!p.onGround || input.moveY < 0) &&
+          (p.facing === climbWall || input.moveX === climbWall)
+      : false;
 
     if (canClimbWall) {
       p.state = 'climb';
       p.facing = climbWall as -1 | 1;
       p.vx = 0;
 
+      // Snap flush to wall on climb entry (0px gap, never float 2px off wall)
+      if (!wasClimbing) {
+        this.movePlayerX(climbWall * cfg.climbCheckDistPx);
+      }
+
       // Jump out of climb
       if (p.jumpBufferTimer > 0) {
-        p.jumpBufferTimer = 0;
-        p.state = 'normal';
         p.climbNoMoveTimer = cfg.climbNoMoveFrames;
         if (input.moveX === -climbWall) {
           // Wall-jump away from wall (zero stamina cost)
           this.performWallJump(climbWall as -1 | 1, false);
         } else {
           // Climb-jump straight up (eligible for wall-boost stamina refund!)
-          p.vy = cfg.jumpSpeed;
-          p.stamina = Math.max(0, p.stamina - cfg.climbJumpStaminaCost);
-          this.applyLiftBoost();
-          p.varJumpTimer = cfg.varJumpFrames;
-          p.varJumpSpeed = p.vy;
-          this.autoVarJump = false;
-          p.wallBoostTimer = cfg.wallBoostFrames;
-          p.wallBoostDir = (-climbWall) as -1 | 1;
-          this.events.push({
-            type: 'jump',
-            x: p.x + p.w / 2,
-            y: p.y + p.h / 2,
-            kind: 'wall',
-          });
+          this.performClimbJump(climbWall as -1 | 1);
         }
         return;
       }
 
+      let targetVy = 0;
       if (input.moveY < 0) {
         // Check climb-hop over ledge top (Celeste hopWaitX: launch up, wait until feet clear)
         const topBlocked = overlapsSolid(
@@ -1116,17 +1174,20 @@ export class World {
           this.hopWaitXTimer = 14;
           return;
         }
-        p.vy = cfg.climbUpSpeed;
+        targetVy = cfg.climbUpSpeed;
         p.stamina = Math.max(0, p.stamina - cfg.climbUpCostPerSec * FIXED_DT);
       } else if (input.moveY > 0) {
-        p.vy = cfg.climbDownSpeed;
+        targetVy = cfg.climbDownSpeed;
       } else {
-        p.vy = 0;
+        targetVy = 0;
         p.stamina = Math.max(0, p.stamina - cfg.climbHoldCostPerSec * FIXED_DT);
       }
 
+      // Smooth Celeste ClimbAccel (900 px/s^2) instead of instantaneous vy snap
+      p.vy = approach(p.vy, targetVy, 900 * FIXED_DT);
+
       if (p.stamina <= 0) {
-        p.vy = cfg.climbSlipSpeed;
+        p.vy = approach(p.vy, cfg.climbSlipSpeed, 900 * FIXED_DT);
         p.state = 'normal';
       }
       return;
@@ -1137,18 +1198,14 @@ export class World {
       p.state = 'normal';
     }
 
-    // Jump execution: dashAttack grace tech first, then ground/coyote, then wall-jump
+    // Priority 4: Airborne Wall-Jump / Grab Climb-Jump / Neutral Wall-Jump
     if (p.jumpBufferTimer > 0) {
-      if (p.onGround || p.coyoteTimer > 0) {
-        if (p.dashAttackTimer > 0 && p.dashDirY >= 0) {
-          this.performHyperOrWaveDash(input);
-          return;
+      if (input.grab && climbWall !== 0 && p.stamina > 0) {
+        if (input.moveX === -climbWall) {
+          this.performWallJump(climbWall as -1 | 1, false);
         } else {
-          const kind: JumpKind = p.onGround ? 'ground' : 'coyote';
-          this.performGroundJump(input, kind);
+          this.performClimbJump(climbWall as -1 | 1);
         }
-      } else if (p.dashAttackTimer > 0 && this.tryWallBounce()) {
-        return;
       } else {
         const wallSide = this.findWallJumpSide();
         if (wallSide !== 0) {
@@ -1181,28 +1238,37 @@ export class World {
       !p.onGround && input.jump && Math.abs(p.vy) <= cfg.apexThreshold;
     p.apexActive = inApex;
 
-    // Horizontal acceleration / friction
-    const moveDir =
-      p.wallJumpForceTimer > 0 || (p.ducking && p.onGround) ? 0 : input.moveX;
+    // Horizontal acceleration / friction (Celeste Player.cs forceMoveX & RunAccel stop)
+    const moveDir: -1 | 0 | 1 =
+      p.wallJumpForceTimer > 0
+        ? this.wallJumpForceDir
+        : p.ducking && p.onGround
+          ? 0
+          : input.moveX;
     if (moveDir !== 0) {
       p.facing = moveDir;
     }
 
     const maxSpeed = cfg.maxRunSpeed + (inApex ? cfg.apexHorizontalBoost : 0);
     const accelMult = p.onGround ? 1 : cfg.airAccelMult;
-    const decelMult = p.onGround ? 1 : cfg.airDecelMult;
 
     if (moveDir !== 0) {
       const targetVx = moveDir * maxSpeed;
       if (Math.sign(p.vx) === moveDir && Math.abs(p.vx) > maxSpeed) {
-        // Real Celeste: ground uses groundDecel (400), air uses overSpeedDecel (260)
-        const bleed = p.onGround ? cfg.groundDecel : cfg.overSpeedDecel;
-        p.vx = approach(p.vx, targetVx, bleed * FIXED_DT);
+        // Preserve exact frame-0 launch speed on wall-jump/wall-boost; bleed smoothly thereafter
+        if (p.wallJumpForceTimer < cfg.wallJumpForceFrames) {
+          const bleed = p.onGround ? cfg.groundDecel : cfg.overSpeedDecel;
+          p.vx = approach(p.vx, targetVx, bleed * FIXED_DT);
+        }
       } else {
         p.vx = approach(p.vx, targetVx, cfg.groundAccel * accelMult * FIXED_DT);
       }
-    } else if (p.wallJumpForceTimer <= 0) {
-      p.vx = approach(p.vx, 0, cfg.groundDecel * decelMult * FIXED_DT);
+    } else if (p.ducking && p.onGround) {
+      // Celeste Player.cs DuckFriction = 500 px/s^2 for smooth crouch slides
+      p.vx = approach(p.vx, 0, 500 * FIXED_DT);
+    } else {
+      // Stopping deceleration when releasing input: Celeste stopDecel (1000 ground, 650 air)
+      p.vx = approach(p.vx, 0, cfg.stopDecel * accelMult * FIXED_DT);
     }
 
     // Wall-slide check (with Celeste wear-off timer & grippy catch deceleration)
@@ -1320,13 +1386,17 @@ export class World {
     p.wallSlideTimer = cfg.wallSlideTimeFrames;
 
     if (isNeutral) {
-      // Neutral wall-jump: zero stamina cost, slightly tighter arc
+      // Neutral wall-jump: full wall-jump speed (130/-105), 0 stamina, 0 forceMoveX timer
       p.vx = -wallSide * cfg.neutralWallJumpHSpeed;
       p.vy = cfg.neutralWallJumpVSpeed;
+      p.wallJumpForceTimer = 0;
+      this.wallJumpForceDir = 0;
     } else {
+      // Directional wall-jump: forces moveDir = -wallSide for wallJumpForceFrames (10f)
       p.vx = -wallSide * cfg.wallJumpHSpeed;
       p.vy = cfg.wallJumpVSpeed;
       p.wallJumpForceTimer = cfg.wallJumpForceFrames;
+      this.wallJumpForceDir = (-wallSide) as -1 | 1;
     }
 
     this.applyLiftBoost();
@@ -1951,10 +2021,14 @@ export class World {
           p.vy = cfg.springUpSpeed;
           p.varJumpTimer = cfg.varJumpFrames;
           p.varJumpSpeed = p.vy;
+          p.wallJumpForceTimer = 0;
+          this.wallJumpForceDir = 0;
           this.autoVarJump = true;
           shakeY = -1;
         } else if (s.dir === 'down') {
           p.vy = -cfg.springUpSpeed;
+          p.wallJumpForceTimer = 0;
+          this.wallJumpForceDir = 0;
           this.autoVarJump = false;
           shakeY = 1;
         } else if (s.dir === 'left') {
@@ -1962,6 +2036,7 @@ export class World {
           p.vy = cfg.springSideSpeedY;
           p.facing = -1;
           p.wallJumpForceTimer = cfg.springSideForceFrames;
+          this.wallJumpForceDir = -1;
           this.autoVarJump = false;
           shakeX = -1;
         } else {
@@ -1969,6 +2044,7 @@ export class World {
           p.vy = cfg.springSideSpeedY;
           p.facing = 1;
           p.wallJumpForceTimer = cfg.springSideForceFrames;
+          this.wallJumpForceDir = 1;
           this.autoVarJump = false;
           shakeX = 1;
         }

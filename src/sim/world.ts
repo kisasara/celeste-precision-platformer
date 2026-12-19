@@ -999,12 +999,16 @@ export class World {
     p.varJumpTimer = cfg.wallBounceVarJumpFrames;
     p.varJumpSpeed = p.vy;
     this.autoVarJump = false;
+    p.coyoteTimer = 0;
     p.jumpBufferTimer = 0;
+    p.wallSlideTimer = cfg.wallSlideTimeFrames;
+    p.wallBoostTimer = 0;
     p.state = 'normal';
     p.dashTimer = 0;
     p.dashAttackTimer = 0;
-    p.wallJumpForceTimer = cfg.wallJumpForceFrames;
-    this.wallJumpForceDir = (-wallSide) as -1 | 1;
+    // Real Celeste SuperWallJump: NO forceMoveXTimer — immediate full left/right air control!
+    p.wallJumpForceTimer = 0;
+    this.wallJumpForceDir = 0;
     this.setDucking(false);
 
     this.events.push({

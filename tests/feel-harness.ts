@@ -1604,4 +1604,41 @@ describe('Celeste Wall Mechanics & Stop Feel (#34)', () => {
     }
     assert.equal(landed, true, 'Climb-hop with Grab+Up only should vault onto ledge top');
   });
+
+  test('wall-bounce (SuperWallJump) has zero forceMoveX lockout — holding left/right steers immediately', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    // Vertical wall at col 15 (x=120), starting at row 12 (y=96) so player can curve back over top
+    fillTileRect(tiles, 15, 12, 2, 11, TileType.SOLID);
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth - 2; // 2px from wall on right
+    p.y = 120;
+    p.facing = 1;
+    p.onGround = false;
+
+    // Up-dash then wall-bounce off right wall
+    world.step(driver.frame({ up: true, dash: true }));
+    for (let i = 0; i < cfg.dashFreezeFrames + 1; i++) {
+      world.step(driver.frame({ up: true }));
+    }
+    const tBounce = world.step(driver.frame({ right: true, jump: true }));
+    const je = tBounce.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump' && je.kind === 'wall_bounce');
+    assert.equal(world.getSnapshot().player.wallJumpForceTimer, 0, 'SuperWallJump must have 0 forceMoveXTimer');
+    assert.equal(tBounce.vel.x, -cfg.wallBounceSpeedX); // -170 initial kick away
+
+    // Hold RIGHT immediately after wall-bounce -> vx must accelerate strongly toward +90 from frame 1 (no 10f lockout!)
+    let vxAfter10 = tBounce.vel.x;
+    for (let i = 0; i < 10; i++) {
+      const t = world.step(driver.frame({ right: true, jump: true }));
+      vxAfter10 = t.vel.x;
+    }
+    // 10 frames of air accel (650/60 = 10.83/f) from -170 -> ~ -61.7 (vs old lockout stuck at -130)
+    assert.ok(
+      vxAfter10 > -80,
+      `Expected immediate right steering after wall-bounce (vx > -80 after 10f), got ${vxAfter10.toFixed(1)}`,
+    );
+  });
 });

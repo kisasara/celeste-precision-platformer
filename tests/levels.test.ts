@@ -7,12 +7,15 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
   DEFAULT_ROOM_ID,
+  DIFFICULTIES,
   FIRST_CHAPTER_ROOM_ID,
   GYM_ROOM_ID,
   ROOM_IDS,
   ROOMS,
+  getDifficultyForRoom,
   getNextRoom,
   getRoomById,
+  getRoomsByDifficulty,
   validateRoom,
 } from '../src/levels/index';
 import { createPhysicsConfig } from '../src/sim/config';
@@ -37,7 +40,7 @@ function tileAt(room: RoomData, col: number, row: number): number {
 }
 
 describe('Room Registry & Structural Validation', () => {
-  test('contains gym + ch1-1..ch1-7 in order with valid progression links', () => {
+  test('contains gym + A-Side + B-Side + C-Side (14 rooms) with scoped difficulty progression', () => {
     assert.equal(GYM_ROOM_ID, 'gym');
     assert.equal(FIRST_CHAPTER_ROOM_ID, 'ch1-1');
     assert.equal(DEFAULT_ROOM_ID, 'ch1-1');
@@ -50,14 +53,40 @@ describe('Room Registry & Structural Validation', () => {
       'ch1-5',
       'ch1-6',
       'ch1-7',
+      'b1-1',
+      'b1-2',
+      'b1-3',
+      'b1-4',
+      'c1-1',
+      'c1-2',
     ]);
 
+    assert.deepEqual(
+      DIFFICULTIES.map((d) => d.id),
+      ['gym', 'a-side', 'b-side', 'c-side'],
+    );
+    assert.equal(getRoomsByDifficulty('gym').length, 1);
+    assert.equal(getRoomsByDifficulty('a-side').length, 7);
+    assert.equal(getRoomsByDifficulty('b-side').length, 4);
+    assert.equal(getRoomsByDifficulty('c-side').length, 2);
+
+    // Every room's getNextRoom must stay strictly within the same difficulty
     for (const room of ROOMS) {
-      assert.ok(getNextRoom(room.id));
+      const diff = getDifficultyForRoom(room.id);
+      const next = getNextRoom(room.id);
+      assert.ok(next, `Missing next room for ${room.id}`);
+      assert.equal(
+        getDifficultyForRoom(next.id),
+        diff,
+        `getNextRoom("${room.id}") escaped difficulty ${diff} -> ${next.id}`,
+      );
       for (const ex of room.exits) {
         assert.ok(getRoomById(ex.targetRoomId));
       }
     }
+    assert.equal(getNextRoom('ch1-7')?.id, 'ch1-1');
+    assert.equal(getNextRoom('b1-4')?.id, 'b1-1');
+    assert.equal(getNextRoom('c1-2')?.id, 'c1-1');
   });
 
   for (const room of ROOMS) {
@@ -537,4 +566,155 @@ describe('Critical Level Trajectory & Feel Audits', () => {
     }
     assert.equal(world.getTelemetry().onGround, true);
   });
+
+  test('b1-1: zero-lockout wall-bounce off spire 1 curves cleanly onto row 12 ledge', () => {
+    const room = getRoomById('b1-1')!;
+    const cfg = createPhysicsConfig();
+    const world = new World(room, cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    // Spire 1 is at col 10, rows 12..16 (left face x=80, top y=96)
+    p.x = 80 - cfg.playerWidth - 1;
+    p.y = 124;
+    p.onGround = false;
+
+    world.step(driver.frame({ up: true, dash: true }));
+    for (let i = 0; i < cfg.dashFreezeFrames; i++) {
+      world.step(driver.frame({ up: true }));
+    }
+    const tb = world.step(driver.frame({ up: true, jump: true }));
+    const je = tb.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump' && je.kind === 'wall_bounce');
+
+    // Steer RIGHT immediately (zero lockout!) to land on col 10..12 row 12 (y=96)
+    let landedOnSpire = false;
+    for (let i = 0; i < 40; i++) {
+      const t = world.step(driver.frame({ right: true, jump: tIsRising(world) }));
+      if (t.onGround && t.pos.x >= 76 && t.pos.x <= 104 && t.pos.y <= 96 - cfg.playerHeight + 1) {
+        landedOnSpire = true;
+        break;
+      }
+      if (t.events.some((e) => e.type === 'death')) break;
+    }
+    assert.equal(landedOnSpire, true, 'b1-1 wall-bounce should curve cleanly onto spire 1 ledge');
+  });
+
+  test('b1-2: wave-dash across spike chasm reaches crumble ledge safely', () => {
+    const room = getRoomById('b1-2')!;
+    const cfg = createPhysicsConfig();
+    const world = new World(room, cfg);
+    const driver = new ScriptedInputDriver();
+    // Spawn on row 17 (surface y=136), cols 0..8 (ends x=72). Crumble at cols 18..20, row 16 (x=144..168, y=128)
+    let waveFired = false;
+    let reachedCrumble = false;
+    for (let i = 0; i < 70; i++) {
+      const startDash = i === 8;
+      const tryJump =
+        i === 8 + cfg.dashFreezeFrames + 7 ||
+        (waveFired && world.getTelemetry().vel.y < 10);
+      const t = world.step(
+        driver.frame({
+          right: true,
+          down: i >= 8 && i < 8 + cfg.dashFreezeFrames + 6,
+          dash: startDash,
+          jump: tryJump,
+        }),
+      );
+      if (t.events.some((e) => e.type === 'jump' && e.kind === 'wave')) waveFired = true;
+      if (t.pos.x >= 140 && t.pos.x <= 172 && t.pos.y <= 128 && t.pos.y >= 100) {
+        reachedCrumble = true;
+        break;
+      }
+      if (t.events.some((e) => e.type === 'death')) break;
+    }
+    console.log(`[LEVEL][b1-2 wave chasm] waveFired=${waveFired}, reachedCrumble=${reachedCrumble}`);
+    assert.equal(waveFired, true);
+    assert.equal(reachedCrumble, true);
+  });
+
+  test('b1-3: zip-0 passes under ceiling spikes, C.S checkpoint safe, and spring S reaches zip-1', () => {
+    const room = getRoomById('b1-3')!;
+    const cfg = createPhysicsConfig();
+
+    // 1. Zip-0 ride under ceiling spikes (col 9..14 row 12)
+    const w0 = new World(room, cfg);
+    const z0 = room.zipBlocks[0];
+    const p0 = w0.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    p0.x = z0.x + 4;
+    p0.y = z0.y - cfg.playerHeight;
+    p0.onGround = true;
+    for (let i = 0; i < 50; i++) {
+      const t = w0.step(emptyInput());
+      assert.equal(t.events.some((e) => e.type === 'death'), false, 'b1-3 zip-0 hit ceiling spikes!');
+    }
+
+    // 2. Checkpoint C.S safe against widened 12x7 spring
+    const cp = room.checkpoints[0];
+    const wc = new World(room, cfg);
+    wc.loadRoom(room, { x: cp.x, y: cp.y });
+    for (let i = 0; i < 30; i++) {
+      assert.equal(wc.step(emptyInput()).events.some((e) => e.type === 'spring'), false);
+    }
+
+    // 3. Spring S (row 16) reaches zip-1 top (row 11 = 88 -> need playerY <= 77)
+    const spring = room.springs.find((s) => s.dir === 'up')!;
+    const ws = new World(room, cfg);
+    const ps = ws.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    ps.x = spring.x;
+    ps.y = spring.y + TILE_SIZE - cfg.playerHeight;
+    ps.onGround = false;
+    let minY = 999;
+    for (let i = 0; i < 40; i++) {
+      const t = ws.step(emptyInput());
+      if (t.pos.y < minY) minY = t.pos.y;
+    }
+    assert.ok(minY <= 11 * TILE_SIZE - cfg.playerHeight, `b1-3 spring missed zip-1 (${minY})`);
+  });
+
+  test('c1-1: tight spike gate at col 31 has >= 32px passable clearance', () => {
+    const room = getRoomById('c1-1')!;
+    // Ceiling spike row 7 (y=56..64), floor spike row 12 (y=96..104)
+    const gateTop = 8 * TILE_SIZE;
+    const gateBot = 12 * TILE_SIZE;
+    assert.ok(gateBot - gateTop >= 32, `c1-1 spike gate gap too narrow: ${gateBot - gateTop}px`);
+    assert.equal(tileAt(room, 31, 8), TileType.EMPTY);
+    assert.equal(tileAt(room, 31, 11), TileType.EMPTY);
+  });
+
+  test('c1-2: right spring R launches cleanly onto summit exit terrace', () => {
+    const room = getRoomById('c1-2')!;
+    const cfg = createPhysicsConfig();
+    const rightSpring = room.springs.find((s) => s.dir === 'right')!;
+    assert.ok(rightSpring);
+
+    const world = new World(room, cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    p.x = rightSpring.x;
+    p.y = rightSpring.y + TILE_SIZE - cfg.playerHeight;
+    p.onGround = true;
+
+    let hitR = false;
+    let died = false;
+    let landedSummit = false;
+    for (let i = 0; i < 60; i++) {
+      const t = world.step(driver.frame({ right: true }));
+      if (t.events.some((e) => e.type === 'spring')) hitR = true;
+      if (t.events.some((e) => e.type === 'death')) {
+        died = true;
+        break;
+      }
+      if (t.pos.x >= 35 * TILE_SIZE && t.onGround && t.pos.y <= 12 * TILE_SIZE) {
+        landedSummit = true;
+        break;
+      }
+    }
+    assert.equal(hitR, true);
+    assert.equal(died, false);
+    assert.equal(landedSummit, true, 'c1-2 R-spring should land cleanly on summit terrace');
+  });
 });
+
+function tIsRising(world: World): boolean {
+  return world.getTelemetry().vel.y < 0;
+}

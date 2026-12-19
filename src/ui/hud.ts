@@ -1,5 +1,11 @@
 // Minimal HUD overlay + A/B Feel Profile Switcher + Copy Feel Report + localStorage persistence.
 
+import {
+  DIFFICULTIES,
+  getDifficultyForRoom,
+  getRoomsByDifficulty,
+  type DifficultyId,
+} from '../levels';
 import type { PhysicsConfig, RoomData, WorldSnapshot } from '../sim/types';
 
 const SAVE_STORAGE_KEY = 'celeste_summit_save_v1';
@@ -119,6 +125,7 @@ export function formatSpeedrunTime(ms: number): string {
 }
 
 export interface HudCallbacks {
+  onSelectDifficulty: (diffId: DifficultyId) => void;
   onSelectRoom: (roomId: string) => void;
   onSelectFeelProfile: (id: FeelProfileId) => void;
   onCopyFeelReport: () => string;
@@ -134,6 +141,7 @@ export class GameHud {
   private bestEl: HTMLElement;
   private berriesEl: HTMLElement;
   private deathsEl: HTMLElement;
+  private diffButtons: Map<DifficultyId, HTMLButtonElement> = new Map();
   private feelSelect: HTMLSelectElement;
   private copyBtn: HTMLButtonElement;
   private roomSelect: HTMLSelectElement;
@@ -144,6 +152,7 @@ export class GameHud {
   private toastEl: HTMLElement;
   private totalBerries: number;
 
+  private activeDifficulty: DifficultyId = 'a-side';
   private lastTimerText = '';
   private lastBerryCount = -1;
   private lastDeathCount = -1;
@@ -190,9 +199,28 @@ export class GameHud {
 
     leftGroup.append(timerWrap, berryPill, deathPill);
 
-    // Top-right Feel Profile A/B switcher + room & controls
+    // Top-right Difficulty Switcher + Feel Profile A/B switcher + room & controls
     const rightGroup = document.createElement('div');
     rightGroup.className = 'hud-group';
+
+    const diffGroup = document.createElement('div');
+    diffGroup.className = 'hud-diff-group';
+    diffGroup.setAttribute('role', 'group');
+    diffGroup.setAttribute('aria-label', 'Difficulty');
+    for (const diff of DIFFICULTIES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hud-diff-btn';
+      btn.textContent = diff.shortLabel;
+      btn.title = `${diff.label} — ${diff.description}`;
+      btn.style.setProperty('--diff-accent', diff.accentColor);
+      btn.addEventListener('click', () => {
+        callbacks.onSelectDifficulty(diff.id);
+        btn.blur();
+      });
+      this.diffButtons.set(diff.id, btn);
+      diffGroup.appendChild(btn);
+    }
 
     this.feelSelect = document.createElement('select');
     this.feelSelect.className = 'hud-select hud-feel-select';
@@ -224,12 +252,6 @@ export class GameHud {
     this.roomSelect = document.createElement('select');
     this.roomSelect.className = 'hud-select';
     this.roomSelect.setAttribute('aria-label', 'Select room');
-    for (const room of rooms) {
-      const opt = document.createElement('option');
-      opt.value = room.id;
-      opt.textContent = room.index === 0 ? `Gym — ${room.name}` : `${room.index}. ${room.name}`;
-      this.roomSelect.appendChild(opt);
-    }
     this.roomSelect.addEventListener('change', () => {
       callbacks.onSelectRoom(this.roomSelect.value);
       this.roomSelect.blur();
@@ -276,9 +298,10 @@ export class GameHud {
     });
 
     rightGroup.append(
+      diffGroup,
+      this.roomSelect,
       this.feelSelect,
       this.copyBtn,
-      this.roomSelect,
       this.grabBtn,
       resetBtn,
       this.muteBtn,
@@ -303,6 +326,26 @@ export class GameHud {
 
     this.root.append(topBar, this.toastEl, this.controlsHint);
     container.appendChild(this.root);
+    this.setDifficulty('a-side');
+  }
+
+  public setDifficulty(diffId: DifficultyId): void {
+    this.activeDifficulty = diffId;
+    for (const [id, btn] of this.diffButtons.entries()) {
+      btn.classList.toggle('is-active', id === diffId);
+    }
+    const diffRooms = getRoomsByDifficulty(diffId);
+    this.roomSelect.innerHTML = '';
+    for (let i = 0; i < diffRooms.length; i++) {
+      const room = diffRooms[i];
+      const opt = document.createElement('option');
+      opt.value = room.id;
+      opt.textContent = diffId === 'gym' ? `Gym — ${room.name}` : `${i + 1}. ${room.name}`;
+      this.roomSelect.appendChild(opt);
+    }
+    if (this.lastRoomId && diffRooms.some((r) => r.id === this.lastRoomId)) {
+      this.roomSelect.value = this.lastRoomId;
+    }
   }
 
   private copyToClipboard(text: string): void {
@@ -382,6 +425,10 @@ export class GameHud {
     }
 
     if (snapshot.roomId !== this.lastRoomId) {
+      const roomDiff = getDifficultyForRoom(snapshot.roomId);
+      if (roomDiff !== this.activeDifficulty) {
+        this.setDifficulty(roomDiff);
+      }
       this.roomSelect.value = snapshot.roomId;
       this.lastRoomId = snapshot.roomId;
     }

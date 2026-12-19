@@ -766,10 +766,10 @@ describe('Advanced Celeste Tech', () => {
     for (let i = 0; i < cfg.wallSlideTimeFrames + 12; i++) {
       const t = world.step(driver.frame({ right: true }));
       assertFiniteTelemetry(t, 'wall-slide');
-      if (t.state === 'wallslide') {
-        if (t.vel.y < minVy) minVy = t.vel.y;
-        if (i >= cfg.wallSlideTimeFrames) vyLate = t.vel.y;
+      if (t.state === 'wallslide' && t.vel.y < minVy) {
+        minVy = t.vel.y;
       }
+      if (i >= cfg.wallSlideTimeFrames) vyLate = t.vel.y;
     }
     console.log(`[FEEL][WallSlide] caughtMinVy=${minVy.toFixed(1)}, afterWearOffVy=${vyLate.toFixed(1)}`);
     assert.ok(minVy <= 45, `Expected grippy wall-slide catch <= 45px/s, got ${minVy}`);
@@ -1542,8 +1542,8 @@ describe('Celeste Wall Mechanics & Stop Feel (#34)', () => {
     const t = world.step(driver.frame({ grab: true }));
     assert.equal(t.state, 'climb');
     assert.equal(t.pos.x, 120 - cfg.playerWidth, 'Entering climb must snap flush to 0px gap');
-    // Smooth ClimbAccel: vy decelerates from 40 by 900/60=15 -> 25 (NOT instant snap to 0!)
-    assert.ok(t.vel.y > 0 && t.vel.y <= 30, `Expected smooth ClimbAccel from 40 -> ~25, got ${t.vel.y}`);
+    // ClimbGrabYMult = 0.2 (Player.cs:3056): 40 * 0.2 = 8, smoothly damped by ClimbAccel
+    assert.ok(t.vel.y >= 0 && t.vel.y <= 10, `Expected ClimbGrabYMult 40 -> <=8, got ${t.vel.y}`);
   });
 
   test('wall-jump forces away direction while neutral wall-jump uses 130/-105 with 0 force timer', () => {
@@ -1564,7 +1564,7 @@ describe('Celeste Wall Mechanics & Stop Feel (#34)', () => {
     const tForced = dw.step(dd.frame({ right: true, jump: true }));
     assert.ok(tForced.vel.x < -100, `Expected forceMoveX to keep pushing away from wall, got vx=${tForced.vel.x}`);
 
-    // Neutral wall-jump: full 130/-105 AND 0 force timer (so frame-0 air stop decel 650/60 applies immediately)
+    // Neutral wall-jump: exact frame-0 -130/-105 AND 0 force timer
     const nw = new World(makeRoom(tiles), cfg);
     const nd = new ScriptedInputDriver();
     const np = nw.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean; stamina: number };
@@ -1577,7 +1577,7 @@ describe('Celeste Wall Mechanics & Stop Feel (#34)', () => {
     const je = tNeut.events.find((e) => e.type === 'jump');
     assert.ok(je && je.type === 'jump');
     assert.equal(je.kind, 'neutral_wall');
-    assertClose(tNeut.vel.x, -(cfg.neutralWallJumpHSpeed - cfg.stopDecel * cfg.airAccelMult * FIXED_DT), 0.5);
+    assert.equal(tNeut.vel.x, -130);
     assert.equal(tNeut.vel.y, -105);
     assert.equal(nw.getSnapshot().player.wallJumpForceTimer, 0);
   });
@@ -1640,5 +1640,147 @@ describe('Celeste Wall Mechanics & Stop Feel (#34)', () => {
       vxAfter10 > -80,
       `Expected immediate right steering after wall-bounce (vx > -80 after 10f), got ${vxAfter10.toFixed(1)}`,
     );
+  });
+});
+
+// ============================================================================
+// 11. Official NoelFB/Celeste Player.cs Source Parity (#45 / #47)
+// ============================================================================
+describe('Official Player.cs Source Parity (#45)', () => {
+  test('DashSlide converts down-diag dash on ground into ducking 1.2x slide and still emits wave-dash', () => {
+    const cfg = createPhysicsConfig();
+    const world = new World(makeFlatFloorRoom(20, 40), cfg);
+    const driver = new ScriptedInputDriver();
+
+    world.step(driver.frame({ down: true, right: true, dash: true }));
+    for (let i = 0; i < cfg.dashFreezeFrames; i++) {
+      world.step(driver.frame({ down: true, right: true }));
+    }
+    const tSlide = world.step(driver.frame({ down: true, right: true }));
+    console.log(`[PARITY][DashSlide] vx=${tSlide.vel.x.toFixed(1)}, vy=${tSlide.vel.y.toFixed(1)}, ducking=${tSlide.ducking}`);
+    assert.equal(tSlide.ducking, true);
+    assert.equal(tSlide.vel.y, 0);
+    assert.ok(tSlide.vel.x >= 200, `Expected 1.2x DodgeSlideSpeedMult (~203.6), got ${tSlide.vel.x}`);
+
+    let waveFired = false;
+    let dashesAfter = 0;
+    for (let i = 0; i < 10; i++) {
+      const t = world.step(driver.frame({ right: true, jump: i === 5 }));
+      const je = t.events.find((e) => e.type === 'jump');
+      if (je && je.type === 'jump') {
+        waveFired = je.kind === 'wave';
+        dashesAfter = t.dashes;
+        break;
+      }
+    }
+    assert.equal(waveFired, true, 'Expected wave-dash kind after DashSlide');
+    assert.equal(dashesAfter, cfg.maxDashes);
+  });
+
+  test('pressing Jump during non-upward dash near wall cancels into wall-jump', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID);
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth - 1;
+    p.y = 120;
+    p.onGround = false;
+
+    world.step(driver.frame({ right: true, dash: true }));
+    for (let i = 0; i < cfg.dashFreezeFrames; i++) {
+      world.step(driver.frame({ right: true }));
+    }
+    const t = world.step(driver.frame({ right: true, jump: true }));
+    const je = t.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump');
+    assert.equal(je.kind, 'wall');
+    assert.equal(t.vel.x, -cfg.wallJumpHSpeed);
+    assert.equal(t.vel.y, cfg.wallJumpVSpeed);
+  });
+
+  test('airborne Grab+Jump with wall BEHIND player performs 0-stamina wall-jump (not climb-jump)', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID);
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; facing: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth;
+    p.y = 120;
+    p.facing = -1;
+    p.onGround = false;
+
+    const t = world.step(driver.frame({ grab: true, jump: true }));
+    const je = t.events.find((e) => e.type === 'jump');
+    assert.ok(je && je.type === 'jump');
+    assert.equal(je.kind, 'neutral_wall');
+    assert.equal(t.stamina, cfg.climbMaxStamina, 'Wall behind player must NOT burn climb-jump stamina');
+    assert.equal(t.vel.x, -cfg.wallJumpHSpeed);
+  });
+
+  test('holding Down breaks out of wall-slide into fast-fall', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 15, 0, 2, 23, TileType.SOLID);
+    const world = new World(makeRoom(tiles), cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; vy: number; onGround: boolean };
+    p.x = 120 - cfg.playerWidth;
+    p.y = 40;
+    p.vy = 60;
+    p.onGround = false;
+
+    const tSlide = world.step(driver.frame({ right: true }));
+    assert.equal(tSlide.state, 'wallslide');
+
+    const tBreak = world.step(driver.frame({ right: true, down: true }));
+    assert.equal(tBreak.state, 'normal', 'Holding Down must break out of wall-slide');
+  });
+
+  test('walking off a rising zip block auto-launches with vertical liftBoostY', () => {
+    const cfg = createPhysicsConfig();
+    const room = makeFlatFloorRoom(22, 40, {
+      zipBlocks: [{ id: 'z-up', x: 40, y: 152, w: 24, h: 8, endX: 40, endY: 72 }],
+    });
+    const world = new World(room, cfg);
+    const driver = new ScriptedInputDriver();
+    const p = world.getSnapshot().player as { x: number; y: number; onGround: boolean };
+    p.x = 60;
+    p.y = 152 - cfg.playerHeight;
+    p.onGround = true;
+
+    let launched = false;
+    for (let i = 0; i < 12; i++) {
+      const t = world.step(driver.frame({ right: true }));
+      if (!t.onGround && t.vel.y < -40) {
+        launched = true;
+        console.log(`[PARITY][ZipWalkOff] autoLaunch vy=${t.vel.y.toFixed(1)}`);
+        break;
+      }
+    }
+    assert.equal(launched, true, 'Walking off rising zip block should auto-launch upward with liftBoostY');
+  });
+
+  test('solid ceiling bonk clears dashAttackTimer and only protects varJump in first 3 frames', () => {
+    const cfg = createPhysicsConfig();
+    const tiles = makeEmptyTiles();
+    fillTileRect(tiles, 0, 20, GRID_COLS, 3, TileType.SOLID);
+    fillTileRect(tiles, 8, 12, 8, 2, TileType.SOLID);
+    const world = new World(makeRoom(tiles, { spawn: { x: 80, y: 160 } }), cfg);
+    const p = world.getSnapshot().player as {
+      x: number; y: number; vy: number; onGround: boolean; varJumpTimer: number; dashAttackTimer: number;
+    };
+    p.x = 80;
+    p.y = 112;
+    p.vy = -120;
+    p.onGround = false;
+    p.varJumpTimer = 5;
+    p.dashAttackTimer = 10;
+
+    world.step(emptyInput({ jump: true }));
+    assert.equal(world.getSnapshot().player.varJumpTimer, 0, 'Late ceiling bonk must clear varJumpTimer');
+    assert.equal(world.getSnapshot().player.dashAttackTimer, 0, 'Ceiling bonk must clear dashAttackTimer');
   });
 });

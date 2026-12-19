@@ -172,6 +172,44 @@ body {
   color: #e0f2fe;
 }
 
+.hud-diff-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  backdrop-filter: blur(8px);
+}
+
+.hud-diff-btn {
+  appearance: none;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.hud-diff-btn:hover {
+  color: var(--text-main);
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.hud-diff-btn.is-active {
+  color: #ffffff;
+  border-color: var(--diff-accent, var(--accent-cyan));
+  background: color-mix(in srgb, var(--diff-accent, var(--accent-cyan)) 28%, rgba(15, 23, 42, 0.9));
+  box-shadow: 0 0 10px color-mix(in srgb, var(--diff-accent, var(--accent-cyan)) 30%, transparent);
+}
+
 .hud-toast {
   position: absolute;
   top: 46px;

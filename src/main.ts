@@ -3,7 +3,15 @@
 
 import './style.css';
 import { SoundSynth } from './audio/synth';
-import { DEFAULT_ROOM_ID, ROOMS, getRoomById } from './levels';
+import {
+  DEFAULT_ROOM_ID,
+  ROOMS,
+  getDifficultyForRoom,
+  getDifficultyInfo,
+  getRoomById,
+  getRoomsByDifficulty,
+  type DifficultyId,
+} from './levels';
 import { GameRenderer } from './render/renderer';
 import { DEFAULT_PHYSICS_CONFIG } from './sim/config';
 import { InputProcessor, createEmptyRawInput, type InputAction } from './sim/input';
@@ -80,6 +88,8 @@ export interface GameSwarmAPI {
   getPhysicsConfig: () => PhysicsConfig;
   setPhysicsConfig: (partial: Partial<PhysicsConfig>) => PhysicsConfig;
   loadRoom: (roomId: string, spawnOverride?: Vec2) => boolean;
+  setDifficulty: (diffId: DifficultyId) => boolean;
+  getDifficulty: () => DifficultyId;
   teleport: (x: number, y: number, resetEntities?: boolean) => void;
   resetRoom: () => void;
   getSnapshot: () => WorldSnapshot;
@@ -162,8 +172,9 @@ function bootstrap(): void {
     const profile = getFeelProfile(currentFeelProfile);
     const cfg = world.getConfig();
     const roomId = world.getSnapshot().roomId;
+    const diffId = getDifficultyForRoom(roomId);
     return (
-      `Feel Profile: ${profile.label} | interp=${renderInterpolation ? 'ON' : 'OFF'} | ` +
+      `Feel Profile: ${profile.label} | diff=${diffId} | interp=${renderInterpolation ? 'ON' : 'OFF'} | ` +
       `stopDecel=${cfg.stopDecel} groundAccel=${cfg.groundAccel} dashFreeze=${cfg.dashFreezeFrames}f ` +
       `jumpBuf=${cfg.jumpBufferFrames}f coyote=${cfg.coyoteFrames}f | grab=${grabMode} | room=${roomId}`
     );
@@ -182,10 +193,24 @@ function bootstrap(): void {
     audio.resetCrystalChain();
     save.currentRoomId = target.id;
     persistSave(save);
-    if (target.id === 'ch1-1' && !spawnOverride) {
+    const diff = getDifficultyForRoom(target.id);
+    hud.setDifficulty(diff);
+    const diffRooms = getRoomsByDifficulty(diff);
+    if (diff !== 'gym' && diffRooms[0]?.id === target.id && !spawnOverride) {
       runElapsedMs = 0;
     }
     return true;
+  };
+
+  const selectDifficulty = (diffId: DifficultyId, withWipe = true): boolean => {
+    const diffRooms = getRoomsByDifficulty(diffId);
+    if (diffRooms.length === 0) return false;
+    hud.setDifficulty(diffId);
+    const ok = loadRoomById(diffRooms[0].id, undefined, withWipe);
+    if (ok && withWipe) {
+      hud.showToast(getDifficultyInfo(diffId).label);
+    }
+    return ok;
   };
 
   const resetCurrentRoom = (): void => {
@@ -212,6 +237,10 @@ function bootstrap(): void {
   };
 
   const hud = new GameHud(uiRoot, ROOMS, {
+    onSelectDifficulty: (diffId) => {
+      audio.unlock();
+      selectDifficulty(diffId, true);
+    },
     onSelectRoom: (roomId) => {
       audio.unlock();
       loadRoomById(roomId, undefined, true);
@@ -270,9 +299,10 @@ function bootstrap(): void {
     getSavedPresets: () => save.presets,
   });
 
-  // Initialize renderer with starting room, persisted berries, grab mode, and active feel profile
+  // Initialize renderer with starting room, persisted berries, grab mode, difficulty, and active feel profile
   renderer.setCollectedBerries(collectedSet);
   renderer.onRoomLoaded(initialRoom, world.getSnapshot());
+  hud.setDifficulty(getDifficultyForRoom(initialRoom.id));
   applyGrabMode(grabMode);
   applyFeelProfile(currentFeelProfile, false);
 
@@ -536,6 +566,16 @@ function bootstrap(): void {
         renderer.render(world.getSnapshot(), 1, tuningPanel.isOpen(), world.getConfig());
       }
       return ok;
+    },
+    setDifficulty(diffId: DifficultyId): boolean {
+      const ok = selectDifficulty(diffId, false);
+      if (ok) {
+        renderer.render(world.getSnapshot(), 1, tuningPanel.isOpen(), world.getConfig());
+      }
+      return ok;
+    },
+    getDifficulty(): DifficultyId {
+      return getDifficultyForRoom(world.getSnapshot().roomId);
     },
     teleport(x: number, y: number, resetEntities = false): void {
       const snap = world.getSnapshot();
